@@ -24,6 +24,7 @@ from .serializers import (
     PasswordChangeSerializer,
     ProfileUpdateSerializer,
     RegisterSerializer,
+    ResendVerificationSerializer,
     UserSerializer,
 )
 
@@ -191,6 +192,46 @@ class VerifyEmailView(APIView):
             status = status.HTTP_200_OK,
         )
 
+class ResendVerificationView(APIView):
+    permission_classes = [AllowAny]
+
+    def post(self, request):
+        serializer = ResendVerificationSerializer(data = request.data)
+        serializer.is_valid(raise_exception = True)
+
+        email = serializer.validated_data["email"]
+
+        user = User.objects.filter(email__iexact = email).first()
+
+        # Return the same response whether the account exists or not.
+        # This avoids revealing registered email addresses.
+        if (
+            user
+            and not user.email_verified
+            and user.status == User.Status.PENDING
+        ):
+            try:
+                send_verification_email(user)
+            except Exception:
+                logger.exception(
+                    "Could not resend verification email to user %s",
+                    user.pk,
+                )
+
+                return Response(
+                    {"detail": "Unable to send verification email right now."},
+                    status = status.HTTP_503_SERVICE_UNAVAILABLE,
+                )
+
+        return Response(
+            {
+                "detail": (
+                    "If an eligible account exists, "
+                    "a verification email has been sent."
+                )
+            },
+            status = status.HTTP_200_OK,
+        )
 
 class LoginView(APIView):
     permission_classes = [AllowAny]

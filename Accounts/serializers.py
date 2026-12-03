@@ -209,3 +209,9 @@ class ProfileUpdateSerializer(serializers.ModelSerializer):
                 )
 
             return value
+
+class ResendVerificationSerializer(serializers.Serializer):
+        email = serializers.EmailField()
+
+        def validate_email(self, value):
+            return value.strip().lower()

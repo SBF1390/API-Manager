@@ -7,6 +7,7 @@ from .views import (
     PasswordChangeView,
     RefreshView,
     RegisterView,
+    ResendVerificationView,
     VerifyEmailView,
 )
 
@@ -19,4 +20,5 @@ urlpatterns = [
     path("logout/", LogoutView.as_view(), name = "logout"),
     path("me/", MeView.as_view(), name = "me"),
     path("password/change/", PasswordChangeView.as_view(), name = "password-change",),
+    path("resend-verification/", ResendVerificationView.as_view(), name = "resend-verification",),
 ]
