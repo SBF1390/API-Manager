@@ -9,6 +9,7 @@ from .views import (
     RegisterView,
     ResendVerificationView,
     VerifyEmailView,
+    GoogleAuthView,
 )
 
 
@@ -21,4 +22,5 @@ urlpatterns = [
     path("me/", MeView.as_view(), name = "me"),
     path("password/change/", PasswordChangeView.as_view(), name = "password-change",),
     path("resend-verification/", ResendVerificationView.as_view(), name = "resend-verification",),
+    path("google/", GoogleAuthView.as_view(), name = "google-auth"),
 ]

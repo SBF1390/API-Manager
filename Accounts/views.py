@@ -1,33 +1,29 @@
 from datetime import timedelta
 import logging
+import re
 
+from rest_framework.permissions import AllowAny, IsAuthenticated
+from google.auth.transport import requests as google_requests
+from rest_framework_simplejwt.exceptions import TokenError
+from rest_framework_simplejwt.tokens import RefreshToken
 from django.views.decorators.csrf import csrf_protect
+from google.oauth2 import id_token as google_id_token
 from django.utils.decorators import method_decorator
+from django.db import IntegrityError, transaction
 from django.contrib.auth import get_user_model
 from django.middleware.csrf import get_token
+from rest_framework.response import Response
+from rest_framework.views import APIView
 from django.core.mail import send_mail
 from django.utils import timezone
+from rest_framework import status
 from django.conf import settings
 from django.core import signing
 
-from rest_framework.permissions import AllowAny, IsAuthenticated
-from rest_framework.response import Response
-from rest_framework.views import APIView
-from rest_framework import status
-
-from rest_framework_simplejwt.exceptions import TokenError
-from rest_framework_simplejwt.tokens import RefreshToken
-
-from .serializers import (
-    EmailVerificationSerializer,
-    LoginSerializer,
-    PasswordChangeSerializer,
-    ProfileUpdateSerializer,
-    RegisterSerializer,
-    ResendVerificationSerializer,
-    UserSerializer,
-)
-
+from .serializers import (EmailVerificationSerializer, LoginSerializer,
+    PasswordChangeSerializer, ProfileUpdateSerializer,
+    RegisterSerializer, ResendVerificationSerializer,
+    UserSerializer,GoogleAuthSerializer)
 
 User = get_user_model()
 logger = logging.getLogger(__name__)
@@ -387,4 +383,200 @@ class PasswordChangeView(APIView):
                 pass
 
         clear_refresh_cookie(response)
+        return response
+
+
+def generate_google_username(email):
+    local_part = email.split("@", 1)[0]
+
+    base = re.sub(
+        r"[^A-Za-z0-9_.-]",
+        "",
+        local_part,
+    )[: 70] or "google_user"
+
+    username = base
+    suffix = 1
+
+    while User.objects.filter(username__iexact = username).exists():
+        username = f"{base[:70]}_{suffix}"
+        suffix += 1
+
+    return username
+
+
+class GoogleAuthView(APIView):
+    permission_classes = [AllowAny]
+    authentication_classes = []
+
+    def post(self, request):
+        serializer = GoogleAuthSerializer(data = request.data)
+        serializer.is_valid(raise_exception = True)
+
+        client_id = getattr(settings, "GOOGLE_CLIENT_ID", "")
+
+        if not client_id:
+            logger.error("GOOGLE_CLIENT_ID is not configured.")
+
+            return Response(
+                {"detail": "Google authentication is not configured."},
+                status = status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+
+        raw_token = serializer.validated_data["id_token"]
+
+        try:
+            payload = google_id_token.verify_oauth2_token(
+                raw_token,
+                google_requests.Request(),
+                client_id,
+            )
+        except ValueError:
+            return Response(
+                {"detail": "Invalid or expired Google token."},
+                status = status.HTTP_401_UNAUTHORIZED,
+            )
+
+        # Verify the token issuer explicitly.
+        if payload.get("iss") not in (
+            "accounts.google.com",
+            "https://accounts.google.com",
+        ):
+            return Response(
+                {"detail": "Invalid Google token issuer."},
+                status = status.HTTP_401_UNAUTHORIZED,
+            )
+
+        google_sub = payload.get("sub")
+        email = payload.get("email", "").strip().lower()
+        email_verified = payload.get("email_verified") is True
+        first_name = payload.get("given_name", "")[: 75]
+
+        if not google_sub or not email or not email_verified:
+            return Response(
+                {"detail": "Google account information is incomplete or unverified."},
+                status = status.HTTP_400_BAD_REQUEST,
+            )
+
+        # First, find an account already linked to this Google identity.
+        user = User.objects.filter(google_id = google_sub).first()
+
+        if user:
+            if user.status == User.Status.SUSPENDED:
+                return Response(
+                    {"detail": "This account is suspended."},
+                    status = status.HTTP_403_FORBIDDEN,
+                )
+
+            if not user.is_active:
+                return Response(
+                    {"detail": "This account is not active yet."},
+                    status = status.HTTP_403_FORBIDDEN,
+                )
+
+            return self.create_login_response(user)
+
+        # Never silently link a Google identity to an existing
+        # password-based account just because the email matches.
+        existing_user = User.objects.filter(
+            email__iexact = email
+        ).first()
+
+        if existing_user:
+            return Response(
+                {
+                    "detail": (
+                        "An account with this email already exists. "
+                        "Sign in using that account before linking Google."
+                    )
+                },
+                status = status.HTTP_409_CONFLICT,
+            )
+
+        email_domain = email.rsplit("@", 1)[-1]
+
+        # Google is authoritative for Gmail addresses and verified
+        # Google Workspace addresses with a matching hosted domain.
+        hosted_domain = (payload.get("hd") or "").lower()
+
+        google_controls_email = (
+            email_domain == "gmail.com"
+            or (
+                bool(hosted_domain)
+                and hosted_domain == email_domain
+            )
+        )
+
+        account_status = (
+            User.Status.ACTIVE
+            if google_controls_email
+            else User.Status.PENDING
+        )
+
+        try:
+            with transaction.atomic():
+                user = User.objects.create_user(
+                    username = generate_google_username(email),
+                    email = email,
+                    password = None,
+                    first_name = first_name,
+                    google_id = google_sub,
+                    status = account_status,
+                    email_verified = google_controls_email,
+                )
+
+        except IntegrityError:
+            # A concurrent registration may have claimed this email
+            # or Google identity.
+            return Response(
+                {"detail": "An account with these credentials already exists."},
+                status = status.HTTP_409_CONFLICT,
+            )
+
+        if not google_controls_email:
+            try:
+                send_verification_email(user)
+            except Exception:
+                logger.exception(
+                    "Google account created, but verification email failed for %s",
+                    user.pk,
+                )
+
+                return Response(
+                    {
+                        "detail": (
+                            "Account created, but email verification "
+                            "could not be sent. Please try again later."
+                        )
+                    },
+                    status = status.HTTP_503_SERVICE_UNAVAILABLE,
+                )
+
+            return Response(
+                {
+                    "detail": (
+                        "Account created. Verify your email before signing in."
+                    ),
+                    "verification_required": True,
+                },
+                status = status.HTTP_202_ACCEPTED,
+            )
+
+        return self.create_login_response(user)
+
+    def create_login_response(self, user):
+        refresh = RefreshToken.for_user(user)
+
+        response = Response(
+            {
+                "detail": "Google sign-in successful.",
+                "access": str(refresh.access_token),
+                "user": UserSerializer(user).data,
+            },
+            status = status.HTTP_200_OK,
+        )
+
+        set_refresh_cookie(response, refresh)
+        set_csrf_cookie(response, self.request)
+
         return response
